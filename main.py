@@ -26,13 +26,14 @@ from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy
 from timm.utils import ModelEma
 from optim_factory import create_optimizer, LayerDecayValueAssigner
 
-from datasets import build_dataset
+from dyt_datasets import build_dataset
 from engine import train_one_epoch, evaluate
 
 from utils import NativeScalerWithGradNormCount as NativeScaler
 import utils
 
 from dynamic_tanh import convert_ln_to_dyt
+from rm_ln import convert_norm1_to_identity, convert_norm2_to_identity
 
 
 def str2bool(v):
@@ -154,7 +155,7 @@ def get_args_parser():
     parser.add_argument('--nb_classes', default=1000, type=int,
                         help='number of the classification types')
     parser.add_argument('--imagenet_default_mean_and_std', type=str2bool, default=True)
-    parser.add_argument('--data_set', default='IMNET', choices=['CIFAR', 'IMNET', 'image_folder'],
+    parser.add_argument('--data_set', default='IMNET', choices=['CIFAR', 'IMNET', 'image_folder','hf_parquet'],
                         type=str, help='ImageNet dataset path')
     parser.add_argument('--output_dir', default='',
                         help='path where to save, empty for no saving')
@@ -203,6 +204,10 @@ def get_args_parser():
                         help="Save model checkpoints as W&B Artifacts.")
     
     parser.add_argument('--dynamic_tanh', type=str2bool, default=False)
+
+    parser.add_argument('--remove_layernorm_1', type=str2bool, default=False)
+    parser.add_argument('--remove_layernorm_2', type=str2bool, default=False)
+
 
     return parser
 
@@ -302,6 +307,11 @@ def main(args):
 
     if args.dynamic_tanh:
         model = convert_ln_to_dyt(model)
+    if args.remove_layernorm_1:
+        model = convert_norm1_to_identity(model)
+    if args.remove_layernorm_2:
+        model = convert_norm2_to_identity(model)
+
 
     if args.finetune:
         if args.finetune.startswith('https'):

@@ -1,0 +1,5 @@
+outputs*
+hf_tiny_imagenet
+imagenet_1k
+__pycache__
+tiny_imagenet_imagefolder

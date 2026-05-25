@@ -13,6 +13,37 @@ from timm.data.constants import \
     IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD, IMAGENET_INCEPTION_MEAN, IMAGENET_INCEPTION_STD
 from timm.data import create_transform
 
+from datasets import load_dataset
+from torch.utils.data import Dataset
+from PIL import Image
+from io import BytesIO
+class HFParquetDataset(Dataset):
+    def __init__(self, data_dir, split, transform=None):
+        self.ds = load_dataset("parquet", data_dir=data_dir,cache_dir="../hf_cache/datasets")[split]
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, idx):
+        sample = self.ds[idx]
+        img_obj = sample["image"]
+
+        if isinstance(img_obj, dict):
+            if img_obj.get("bytes") is not None:
+                image = Image.open(BytesIO(img_obj["bytes"])).convert("RGB")
+            else:
+                image = Image.open(img_obj["path"]).convert("RGB")
+        else:
+            image = img_obj.convert("RGB")
+
+        target = int(sample["label"])
+
+        if self.transform is not None:
+            image = self.transform(image)
+
+        return image, target
+
 def build_dataset(is_train, args):
     transform = build_transform(is_train, args)
 
@@ -40,6 +71,14 @@ def build_dataset(is_train, args):
         dataset = datasets.ImageFolder(root, transform=transform)
         nb_classes = args.nb_classes
         assert len(dataset.class_to_idx) == nb_classes
+    elif args.data_set == "hf_parquet":
+        split = "train" if is_train else "validation"
+        dataset = HFParquetDataset(
+            data_dir=args.data_path,
+            split=split,
+            transform=transform
+        )
+        nb_classes = args.nb_classes
     else:
         raise NotImplementedError()
     print("Number of the class = %d" % nb_classes)
