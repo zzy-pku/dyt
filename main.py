@@ -155,8 +155,32 @@ def get_args_parser():
     parser.add_argument('--nb_classes', default=1000, type=int,
                         help='number of the classification types')
     parser.add_argument('--imagenet_default_mean_and_std', type=str2bool, default=True)
-    parser.add_argument('--data_set', default='IMNET', choices=['CIFAR', 'IMNET', 'image_folder','hf_parquet'],
+    parser.add_argument('--data_set', default='IMNET', choices=['CIFAR', 'IMNET', 'image_folder', 'hf_parquet', 'hf_cifar10_c'],
                         type=str, help='ImageNet dataset path')
+    parser.add_argument('--id_data_path', default=None, type=str,
+                        help='ID evaluation dataset path, used by hf_cifar10_c')
+    parser.add_argument('--ood_data_path', default=None, type=str,
+                        help='OOD evaluation dataset path, used by hf_cifar10_c')
+    parser.add_argument('--hf_cache_dir', default=None, type=str,
+                        help='Hugging Face datasets cache dir')
+    parser.add_argument('--train_split', default='train', type=str,
+                        help='HF split name for training data')
+    parser.add_argument('--id_split', default='test', type=str,
+                        help='HF split name for ID evaluation data')
+    parser.add_argument('--ood_split', default=None, type=str,
+                        help='HF split name for OOD evaluation data; leave unset for save_to_disk Dataset')
+    parser.add_argument('--train_image_key', default='img', type=str,
+                        help='image column name for HF training data')
+    parser.add_argument('--id_image_key', default='img', type=str,
+                        help='image column name for HF ID evaluation data')
+    parser.add_argument('--ood_image_key', default='image', type=str,
+                        help='image column name for HF OOD evaluation data')
+    parser.add_argument('--label_key', default='label', type=str,
+                        help='label column name for HF datasets')
+    parser.add_argument('--ood_corruption_name', default=None, type=str, nargs='+',
+                        help='Optional CIFAR-10-C corruption_name filters; supports repeated values or comma-separated names')
+    parser.add_argument('--ood_corruption_level', default=None, type=int, nargs='+',
+                        help='Optional CIFAR-10-C corruption_level filters; supports repeated values')
     parser.add_argument('--output_dir', default='',
                         help='path where to save, empty for no saving')
     parser.add_argument('--log_dir', default=None,
@@ -222,12 +246,24 @@ def main(args):
     np.random.seed(seed)
     cudnn.benchmark = True
 
-    dataset_train, args.nb_classes = build_dataset(is_train=True, args=args)
+    if args.data_set == "hf_cifar10_c":
+        if args.id_data_path is None:
+            args.id_data_path = args.data_path
+        if args.ood_data_path is None:
+            raise ValueError("--ood_data_path is required when --data_set hf_cifar10_c")
+        args.nb_classes = 10
+
+    dataset_train, args.nb_classes = build_dataset(is_train=True, args=args, split="train")
     if args.disable_eval:
         args.dist_eval = False
         dataset_val = None
+        dataset_ood = None
     else:
-        dataset_val, _ = build_dataset(is_train=False, args=args)
+        dataset_val, _ = build_dataset(is_train=False, args=args, split="id")
+        if args.data_set == "hf_cifar10_c":
+            dataset_ood, _ = build_dataset(is_train=False, args=args, split="ood")
+        else:
+            dataset_ood = None
 
     num_tasks = utils.get_world_size()
     global_rank = utils.get_rank()
@@ -236,15 +272,28 @@ def main(args):
         dataset_train, num_replicas=num_tasks, rank=global_rank, shuffle=True, seed=args.seed,
     )
     print("Sampler_train = %s" % str(sampler_train))
-    if args.dist_eval:
+    if dataset_val is None:
+        sampler_val = None
+    elif args.dist_eval:
         if len(dataset_val) % num_tasks != 0:
             print('Warning: Enabling distributed evaluation with an eval dataset not divisible by process number. '
-                    'This will slightly alter validation results as extra duplicate entries are added to achieve '
-                    'equal num of samples per-process.')
+                  'This will slightly alter validation results as extra duplicate entries are added to achieve '
+                  'equal num of samples per-process.')
         sampler_val = torch.utils.data.DistributedSampler(
             dataset_val, num_replicas=num_tasks, rank=global_rank, shuffle=False)
     else:
         sampler_val = torch.utils.data.SequentialSampler(dataset_val)
+    if dataset_ood is not None:
+        if args.dist_eval:
+            if len(dataset_ood) % num_tasks != 0:
+                print('Warning: Enabling distributed OOD evaluation with a dataset not divisible by process number. '
+                      'This will slightly alter OOD results as extra duplicate entries are added.')
+            sampler_ood = torch.utils.data.DistributedSampler(
+                dataset_ood, num_replicas=num_tasks, rank=global_rank, shuffle=False)
+        else:
+            sampler_ood = torch.utils.data.SequentialSampler(dataset_ood)
+    else:
+        sampler_ood = None
 
     if global_rank == 0 and args.log_dir is not None:
         os.makedirs(args.log_dir, exist_ok=True)
@@ -275,6 +324,16 @@ def main(args):
         )
     else:
         data_loader_val = None
+    if dataset_ood is not None:
+        data_loader_ood = torch.utils.data.DataLoader(
+            dataset_ood, sampler=sampler_ood,
+            batch_size=int(1.5 * args.batch_size),
+            num_workers=args.num_workers,
+            pin_memory=args.pin_mem,
+            drop_last=False
+        )
+    else:
+        data_loader_ood = None
 
     mixup_fn = None
     mixup_active = args.mixup > 0 or args.cutmix > 0. or args.cutmix_minmax is not None
@@ -411,8 +470,11 @@ def main(args):
 
     if args.eval:
         print(f"Eval only mode")
-        test_stats = evaluate(data_loader_val, model, device, use_amp=args.use_amp)
-        print(f"Accuracy of the network on {len(dataset_val)} test images: {test_stats['acc1']:.5f}%")
+        id_stats = evaluate(data_loader_val, model, device, use_amp=args.use_amp)
+        print(f"ID accuracy of the network on {len(dataset_val)} images: {id_stats['acc1']:.5f}%, loss: {id_stats['loss']:.5f}")
+        if data_loader_ood is not None:
+            ood_stats = evaluate(data_loader_ood, model, device, use_amp=args.use_amp)
+            print(f"OOD accuracy of the network on {len(dataset_ood)} images: {ood_stats['acc1']:.5f}%, loss: {ood_stats['loss']:.5f}")
         return
 
     max_accuracy = 0.0
@@ -442,40 +504,54 @@ def main(args):
                     args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
                     loss_scaler=loss_scaler, epoch=epoch, model_ema=model_ema)
         if data_loader_val is not None:
-            test_stats = evaluate(data_loader_val, model, device, use_amp=args.use_amp)
-            print(f"Accuracy of the model on the {len(dataset_val)} test images: {test_stats['acc1']:.1f}%")
-            if max_accuracy < test_stats["acc1"]:
-                max_accuracy = test_stats["acc1"]
+            id_stats = evaluate(data_loader_val, model, device, use_amp=args.use_amp)
+            print(f"ID accuracy of the model on {len(dataset_val)} images: {id_stats['acc1']:.1f}%, loss: {id_stats['loss']:.5f}")
+            ood_stats = None
+            if data_loader_ood is not None:
+                ood_stats = evaluate(data_loader_ood, model, device, use_amp=args.use_amp)
+                print(f"OOD accuracy of the model on {len(dataset_ood)} images: {ood_stats['acc1']:.1f}%, loss: {ood_stats['loss']:.5f}")
+            if max_accuracy < id_stats["acc1"]:
+                max_accuracy = id_stats["acc1"]
                 if args.output_dir and args.save_ckpt:
                     utils.save_model(
                         args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
                         loss_scaler=loss_scaler, epoch="best", model_ema=model_ema)
-            print(f'Max accuracy: {max_accuracy:.2f}%')
+            print(f'Max ID accuracy: {max_accuracy:.2f}%')
 
             if log_writer is not None:
-                log_writer.update(test_acc1=test_stats['acc1'], head="perf", step=epoch)
-                log_writer.update(test_acc5=test_stats['acc5'], head="perf", step=epoch)
-                log_writer.update(test_loss=test_stats['loss'], head="perf", step=epoch)
+                log_writer.update(id_acc1=id_stats['acc1'], head="perf", step=epoch)
+                log_writer.update(id_acc5=id_stats['acc5'], head="perf", step=epoch)
+                log_writer.update(id_loss=id_stats['loss'], head="perf", step=epoch)
+                if ood_stats is not None:
+                    log_writer.update(ood_acc1=ood_stats['acc1'], head="perf", step=epoch)
+                    log_writer.update(ood_acc5=ood_stats['acc5'], head="perf", step=epoch)
+                    log_writer.update(ood_loss=ood_stats['loss'], head="perf", step=epoch)
 
             log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
-                         **{f'test_{k}': v for k, v in test_stats.items()},
+                         **{f'id_{k}': v for k, v in id_stats.items()},
                          'epoch': epoch,
                          'n_parameters': n_parameters}
+            if ood_stats is not None:
+                log_stats.update({**{f'ood_{k}': v for k, v in ood_stats.items()}})
 
             # repeat testing routines for EMA, if ema eval is turned on
             if args.model_ema and args.model_ema_eval:
-                test_stats_ema = evaluate(data_loader_val, model_ema.ema, device, use_amp=args.use_amp)
-                print(f"Accuracy of the model EMA on {len(dataset_val)} test images: {test_stats_ema['acc1']:.1f}%")
-                if max_accuracy_ema < test_stats_ema["acc1"]:
-                    max_accuracy_ema = test_stats_ema["acc1"]
+                id_stats_ema = evaluate(data_loader_val, model_ema.ema, device, use_amp=args.use_amp)
+                print(f"ID accuracy of the model EMA on {len(dataset_val)} images: {id_stats_ema['acc1']:.1f}%")
+                if max_accuracy_ema < id_stats_ema["acc1"]:
+                    max_accuracy_ema = id_stats_ema["acc1"]
                     if args.output_dir and args.save_ckpt:
                         utils.save_model(
                             args=args, model=model, model_without_ddp=model_without_ddp, optimizer=optimizer,
                             loss_scaler=loss_scaler, epoch="best-ema", model_ema=model_ema)
                     print(f'Max EMA accuracy: {max_accuracy_ema:.2f}%')
                 if log_writer is not None:
-                    log_writer.update(test_acc1_ema=test_stats_ema['acc1'], head="perf", step=epoch)
-                log_stats.update({**{f'test_{k}_ema': v for k, v in test_stats_ema.items()}})
+                    log_writer.update(id_acc1_ema=id_stats_ema['acc1'], head="perf", step=epoch)
+                log_stats.update({**{f'id_{k}_ema': v for k, v in id_stats_ema.items()}})
+                if data_loader_ood is not None:
+                    ood_stats_ema = evaluate(data_loader_ood, model_ema.ema, device, use_amp=args.use_amp)
+                    print(f"OOD accuracy of the model EMA on {len(dataset_ood)} images: {ood_stats_ema['acc1']:.1f}%")
+                    log_stats.update({**{f'ood_{k}_ema': v for k, v in ood_stats_ema.items()}})
         else:
             log_stats = {**{f'train_{k}': v for k, v in train_stats.items()},
                          'epoch': epoch,
@@ -486,6 +562,14 @@ def main(args):
                 log_writer.flush()
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
+            loss_stats = {
+                "epoch": epoch,
+                "train_loss": log_stats.get("train_loss"),
+                "id_loss": log_stats.get("id_loss"),
+                "ood_loss": log_stats.get("ood_loss"),
+            }
+            with open(os.path.join(args.output_dir, "loss_values.jsonl"), mode="a", encoding="utf-8") as f:
+                f.write(json.dumps(loss_stats) + "\n")
 
         if wandb_logger:
             wandb_logger.log_epoch_metrics(log_stats)
